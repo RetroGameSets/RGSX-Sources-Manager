@@ -157,7 +157,7 @@ function catalog_api_entity(string $entity): array {
     'platforms' => [
       'from' => 'platforms p',
       'id_column' => 'p.id',
-      'select' => 'p.id AS id, p.platform_name, p.source, p.file_name, p.folder, p.platform_image, p.sort_order, p.created_at, p.updated_at',
+      'select' => 'p.id AS id, p.platform_name, p.source, p.file_name, p.folder, p.platform_image, p.screenscraper_system_id, p.sort_order, p.created_at, p.updated_at',
       'visible' => $visiblePlatform,
     ],
     'games' => [

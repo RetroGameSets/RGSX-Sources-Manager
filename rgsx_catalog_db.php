@@ -134,7 +134,7 @@ function rgsx_mysql_pdo(): PDO {
   $pdo->exec("SET SESSION time_zone = '+00:00'");
   $schema = [
     "CREATE TABLE IF NOT EXISTS schema_meta (meta_key VARCHAR(128) PRIMARY KEY, meta_value VARCHAR(255) NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS platforms (id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, platform_name VARCHAR(255) NOT NULL UNIQUE, source VARCHAR(64) NOT NULL DEFAULT '', file_name VARCHAR(255) NOT NULL DEFAULT '', folder VARCHAR(255) NOT NULL DEFAULT '', platform_image VARCHAR(255) NOT NULL DEFAULT '', sort_order INT NOT NULL DEFAULT 0, created_at VARCHAR(32) NOT NULL, updated_at VARCHAR(32) NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+    "CREATE TABLE IF NOT EXISTS platforms (id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, platform_name VARCHAR(255) NOT NULL UNIQUE, source VARCHAR(64) NOT NULL DEFAULT '', file_name VARCHAR(255) NOT NULL DEFAULT '', folder VARCHAR(255) NOT NULL DEFAULT '', platform_image VARCHAR(255) NOT NULL DEFAULT '', screenscraper_system_id BIGINT UNSIGNED NULL, sort_order INT NOT NULL DEFAULT 0, created_at VARCHAR(32) NOT NULL, updated_at VARCHAR(32) NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
     "CREATE TABLE IF NOT EXISTS games (id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, platform_id BIGINT UNSIGNED NOT NULL, name VARCHAR(512) NOT NULL, url VARCHAR(2048) NOT NULL DEFAULT '', size VARCHAR(64) NOT NULL DEFAULT '', size_bytes BIGINT NULL, display_name VARCHAR(512) NOT NULL DEFAULT '', sort_order INT NOT NULL DEFAULT 0, metadata_json LONGTEXT NOT NULL, created_at VARCHAR(32) NOT NULL, updated_at VARCHAR(32) NOT NULL, UNIQUE KEY uq_games_platform_name_url (platform_id, name(190), url(190)), KEY idx_games_platform_sort (platform_id, sort_order, id), CONSTRAINT fk_games_platform FOREIGN KEY (platform_id) REFERENCES platforms(id) ON DELETE CASCADE) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
     "CREATE TABLE IF NOT EXISTS game_assets (id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, game_id BIGINT UNSIGNED NOT NULL, asset_type VARCHAR(64) NOT NULL, url VARCHAR(2048) NOT NULL DEFAULT '', local_path VARCHAR(1024) NOT NULL DEFAULT '', metadata_json LONGTEXT NOT NULL, created_at VARCHAR(32) NOT NULL, updated_at VARCHAR(32) NOT NULL, CONSTRAINT fk_game_assets_game FOREIGN KEY (game_id) REFERENCES games(id) ON DELETE CASCADE) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
     "CREATE TABLE IF NOT EXISTS platform_assets (id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, platform_id BIGINT UNSIGNED NOT NULL, asset_type VARCHAR(64) NOT NULL, file_name VARCHAR(255) NOT NULL DEFAULT '', mime_type VARCHAR(128) NOT NULL DEFAULT 'application/octet-stream', data LONGBLOB NOT NULL, metadata_json LONGTEXT NOT NULL, created_at VARCHAR(32) NOT NULL, updated_at VARCHAR(32) NOT NULL, UNIQUE KEY uq_platform_assets_type (platform_id, asset_type), CONSTRAINT fk_platform_assets_platform FOREIGN KEY (platform_id) REFERENCES platforms(id) ON DELETE CASCADE) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
@@ -145,6 +145,14 @@ function rgsx_mysql_pdo(): PDO {
   ];
   foreach ($schema as $statement) {
     $pdo->exec($statement);
+  }
+  $platformSystemIdColumn = $pdo->query(
+    "SELECT COUNT(*) FROM information_schema.COLUMNS "
+    . "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'platforms' "
+    . "AND COLUMN_NAME = 'screenscraper_system_id'"
+  )->fetchColumn();
+  if (!(int)$platformSystemIdColumn) {
+    $pdo->exec('ALTER TABLE platforms ADD COLUMN screenscraper_system_id BIGINT UNSIGNED NULL AFTER platform_image');
   }
   $triggerStatements = [
     'trg_catalog_platform_insert' => "CREATE TRIGGER trg_catalog_platform_insert AFTER INSERT ON platforms FOR EACH ROW INSERT INTO catalog_changes(entity_type, entity_id, platform_id, operation, changed_at) VALUES('platform', NEW.id, NEW.id, 'upsert', NEW.updated_at)",
@@ -164,7 +172,7 @@ function rgsx_mysql_pdo(): PDO {
       $pdo->exec($statement);
     }
   }
-  $pdo->exec("INSERT INTO schema_meta(meta_key, meta_value) VALUES('schema_version', '5') ON DUPLICATE KEY UPDATE meta_value = VALUES(meta_value)");
+  $pdo->exec("INSERT INTO schema_meta(meta_key, meta_value) VALUES('schema_version', '6') ON DUPLICATE KEY UPDATE meta_value = VALUES(meta_value)");
   $pdo->exec("INSERT INTO schema_meta(meta_key, meta_value) VALUES('catalog_visibility_revision', '0') ON DUPLICATE KEY UPDATE meta_value = meta_value");
   $GLOBALS['rgsx_catalog_db_pdo'] = $pdo;
   return $pdo;
@@ -207,7 +215,7 @@ function rgsx_catalog_db_import_updated_at(mixed $value, string $fallback): stri
 }
 
 function rgsx_catalog_db_platforms(): array {
-  $rows = rgsx_catalog_db()->query('SELECT id, platform_name, source, file_name, folder, platform_image, sort_order, created_at, updated_at FROM platforms ORDER BY sort_order, id')->fetchAll();
+  $rows = rgsx_catalog_db()->query('SELECT id, platform_name, source, file_name, folder, platform_image, screenscraper_system_id, sort_order, created_at, updated_at FROM platforms ORDER BY sort_order, id')->fetchAll();
   return is_array($rows) ? $rows : [];
 }
 
@@ -227,11 +235,12 @@ function rgsx_catalog_db_platform_summary(
     'visibility' => 'CASE WHEN COALESCE(MAX(pv.is_visible), 1) = 0 OR COALESCE(MAX(sv.is_visible), 1) = 0 THEN 1 ELSE 0 END',
     'folder' => 'LOWER(p.folder)',
     'image' => 'LOWER(p.platform_image)',
+    'screenscraper' => 'p.screenscraper_system_id',
     'game_count' => 'COUNT(g.id)',
   ];
   $sortExpression = $sortColumns[$sort] ?? $sortColumns['sort_order'];
   $direction = strtolower($direction) === 'desc' ? 'DESC' : 'ASC';
-  $sql = "SELECT p.id, p.platform_name, p.source, p.file_name, p.folder, p.platform_image, p.sort_order, p.updated_at,
+  $sql = "SELECT p.id, p.platform_name, p.source, p.file_name, p.folder, p.platform_image, p.screenscraper_system_id, p.sort_order, p.updated_at,
                  COALESCE(MAX(pv.is_visible), 1) AS platform_visible,
                  COALESCE(MAX(sv.is_visible), 1) AS source_visible,
                  COUNT(g.id) AS game_count
@@ -325,10 +334,57 @@ function rgsx_catalog_db_platform_count(string $search = ''): int {
 }
 
 function rgsx_catalog_db_platform_by_id(int $platformId): ?array {
-  $stmt = rgsx_catalog_db()->prepare('SELECT id, platform_name, source, file_name, folder, platform_image, sort_order, created_at, updated_at FROM platforms WHERE id = ?');
+  $stmt = rgsx_catalog_db()->prepare('SELECT id, platform_name, source, file_name, folder, platform_image, screenscraper_system_id, sort_order, created_at, updated_at FROM platforms WHERE id = ?');
   $stmt->execute([$platformId]);
   $row = $stmt->fetch();
   return is_array($row) ? $row : null;
+}
+
+function rgsx_catalog_db_apply_screenscraper_matches(array $matches): int {
+  if (count($matches) > 1000) {
+    throw new InvalidArgumentException('Le nombre de correspondances dépasse la limite autorisée.');
+  }
+
+  $validated = [];
+  foreach ($matches as $match) {
+    if (!is_array($match)) {
+      throw new InvalidArgumentException('Format de correspondance ScreenScraper invalide.');
+    }
+    $platformId = filter_var($match['platform_id'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+    $systemId = filter_var($match['system_id'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+    if ($platformId === false || $systemId === false) {
+      throw new InvalidArgumentException('Les IDs de plateforme et ScreenScraper doivent être des entiers positifs.');
+    }
+    if (array_key_exists($platformId, $validated)) {
+      throw new InvalidArgumentException('Une plateforme apparaît plusieurs fois dans les correspondances.');
+    }
+    $validated[$platformId] = $systemId;
+  }
+
+  if ($validated === []) {
+    throw new InvalidArgumentException('Aucune correspondance ScreenScraper à enregistrer.');
+  }
+
+  $pdo = rgsx_catalog_db();
+  $statement = $pdo->prepare(
+    'UPDATE platforms SET screenscraper_system_id = ?, updated_at = ? '
+    . 'WHERE id = ? AND (screenscraper_system_id IS NULL OR screenscraper_system_id = 0)'
+  );
+  $updated = 0;
+  $pdo->beginTransaction();
+  try {
+    foreach ($validated as $platformId => $systemId) {
+      $statement->execute([$systemId, rgsx_catalog_db_now(), $platformId]);
+      $updated += $statement->rowCount();
+    }
+    $pdo->commit();
+  } catch (Throwable $exception) {
+    if ($pdo->inTransaction()) {
+      $pdo->rollBack();
+    }
+    throw $exception;
+  }
+  return $updated;
 }
 
 function rgsx_catalog_db_platform_image_options(): array {
@@ -377,7 +433,7 @@ function rgsx_catalog_db_games_count_by_platform(int $platformId, string $search
 }
 
 function rgsx_catalog_db_games_page(int $platformId, string $search = '', int $limit = 100, int $offset = 0, string $sort = 'name', string $direction = 'asc'): array {
-  $limit = max(1, min($limit, 500));
+  $limit = max(1, min($limit, 100000));
   $offset = max(0, $offset);
   $sortColumns = [
     'name' => 'LOWER(name)',
@@ -418,15 +474,24 @@ function rgsx_catalog_db_create_or_update_platform(array $platform, ?int $platfo
   if ($fileName === '') {
     $fileName = $name . '.json';
   }
+  $hasSystemId = array_key_exists('screenscraper_system_id', $platform);
+  $systemId = $hasSystemId ? rgsx_catalog_db_parse_screenscraper_system_id($platform['screenscraper_system_id']) : null;
   $now = rgsx_catalog_db_now();
   $pdo = rgsx_catalog_db();
   if ($platformId !== null) {
-    $stmt = $pdo->prepare('UPDATE platforms SET platform_name = ?, source = ?, file_name = ?, folder = ?, platform_image = ?, updated_at = ? WHERE id = ?');
-    $stmt->execute([$name, $source, $fileName, $folder, $image, $now, $platformId]);
+    $systemIdUpdate = $hasSystemId ? ', screenscraper_system_id = ?' : '';
+    $stmt = $pdo->prepare('UPDATE platforms SET platform_name = ?, source = ?, file_name = ?, folder = ?, platform_image = ?' . $systemIdUpdate . ', updated_at = ? WHERE id = ?');
+    $values = [$name, $source, $fileName, $folder, $image];
+    if ($hasSystemId) {
+      $values[] = $systemId;
+    }
+    array_push($values, $now, $platformId);
+    $stmt->execute($values);
     return $platformId;
   }
-  $stmt = $pdo->prepare('INSERT INTO platforms(platform_name, source, file_name, folder, platform_image, sort_order, created_at, updated_at) VALUES(?, ?, ?, ?, ?, COALESCE((SELECT MAX(sort_order) + 1 FROM platforms), 0), ?, ?) ON DUPLICATE KEY UPDATE source=VALUES(source), file_name=VALUES(file_name), folder=VALUES(folder), platform_image=VALUES(platform_image), updated_at=VALUES(updated_at)');
-  $stmt->execute([$name, $source, $fileName, $folder, $image, $now, $now]);
+  $systemIdUpdate = $hasSystemId ? ', screenscraper_system_id=VALUES(screenscraper_system_id)' : '';
+  $stmt = $pdo->prepare('INSERT INTO platforms(platform_name, source, file_name, folder, platform_image, screenscraper_system_id, sort_order, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, COALESCE((SELECT MAX(sort_order) + 1 FROM platforms), 0), ?, ?) ON DUPLICATE KEY UPDATE source=VALUES(source), file_name=VALUES(file_name), folder=VALUES(folder), platform_image=VALUES(platform_image), updated_at=VALUES(updated_at)' . $systemIdUpdate);
+  $stmt->execute([$name, $source, $fileName, $folder, $image, $systemId, $now, $now]);
   return rgsx_catalog_db_find_platform_id_by_name($name) ?? 0;
 }
 
@@ -794,6 +859,18 @@ function rgsx_catalog_db_sync_session_images(array $systems): void {
   }
 }
 
+function rgsx_catalog_db_parse_screenscraper_system_id(mixed $value): ?int {
+  $raw = trim((string)($value ?? ''));
+  if ($raw === '') {
+    return null;
+  }
+  $systemId = filter_var($raw, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+  if ($systemId === false) {
+    throw new InvalidArgumentException('L’identifiant ScreenScraper doit être un entier positif.');
+  }
+  return $systemId;
+}
+
 function rgsx_catalog_db_upsert_platform(array $platform, int $sortOrder = 0): int {
   $pdo = rgsx_catalog_db();
   $name = trim((string)($platform['platform_name'] ?? ''));
@@ -804,9 +881,12 @@ function rgsx_catalog_db_upsert_platform(array $platform, int $sortOrder = 0): i
   if ($fileName === '') {
     $fileName = $name . '.json';
   }
+  $hasSystemId = array_key_exists('screenscraper_system_id', $platform);
+  $systemId = $hasSystemId ? rgsx_catalog_db_parse_screenscraper_system_id($platform['screenscraper_system_id']) : null;
+  $systemIdUpdate = $hasSystemId ? ', screenscraper_system_id=VALUES(screenscraper_system_id)' : '';
   $now = rgsx_catalog_db_now();
-  $stmt = $pdo->prepare("INSERT INTO platforms(platform_name, file_name, folder, platform_image, sort_order, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE file_name=VALUES(file_name), folder=VALUES(folder), platform_image=VALUES(platform_image), sort_order=VALUES(sort_order), updated_at=VALUES(updated_at)");
-  $stmt->execute([$name, $fileName, (string)($platform['folder'] ?? ''), (string)($platform['platform_image'] ?? ''), $sortOrder, $now, $now]);
+  $stmt = $pdo->prepare("INSERT INTO platforms(platform_name, file_name, folder, platform_image, screenscraper_system_id, sort_order, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE file_name=VALUES(file_name), folder=VALUES(folder), platform_image=VALUES(platform_image), sort_order=VALUES(sort_order), updated_at=VALUES(updated_at)" . $systemIdUpdate);
+  $stmt->execute([$name, $fileName, (string)($platform['folder'] ?? ''), (string)($platform['platform_image'] ?? ''), $systemId, $sortOrder, $now, $now]);
   $id = rgsx_catalog_db()->prepare('SELECT id FROM platforms WHERE platform_name = ?');
   $id->execute([$name]);
   return (int)$id->fetchColumn();

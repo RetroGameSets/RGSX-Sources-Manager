@@ -8,7 +8,7 @@ Téléchargements rapides:
 
 RGSX Sources Manager est l’interface d’administration du catalogue MariaDB central pour:
 - Modifier directement les plateformes, images et jeux du catalogue partagé
-- Scraper des sources (archive.org, 1fichier, myrient, edgeemu.net, Vimm…) puis ajouter ou mettre à jour les résultats
+- Scraper des sources (archive.org, 1fichier, edgeemu.net, lolroms, Vimm…) puis ajouter ou mettre à jour les résultats
 - Conserver les données existantes pendant les fusions, avec déduplication par nom
 
 Ce dépôt contient une version fonctionnelle qui peut s’utiliser:
@@ -34,6 +34,7 @@ Notes:
 - Le serveur intégré s’arrête lorsque vous fermez la fenêtre qui s’est ouverte ("PHP Server").
 - Dans l’onglet **Jeux**, les tailles sont affichées avec les unités normalisées **B**, **KB**, **MB** ou **GB**.
 - Dans **Plateformes** et **Jeux**, cliquez sur un en-tête de colonne pour trier les résultats (un second clic inverse l’ordre). Les aperçus de résultats du **Scraper** sont également triables.
+- Dans **Plateformes**, utilisez **Proposer des correspondances** pour comparer les noms avec la liste officielle ScreenScraper. Les correspondances uniques sont présélectionnées ; vérifiez les suggestions avant de les cocher et de les enregistrer. Les ID déjà renseignés ne sont pas remplacés. Cette fonction nécessite le proxy ScreenScraper déployé en HTTPS.
 
 ---
 

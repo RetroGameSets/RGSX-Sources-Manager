@@ -625,6 +625,7 @@ function rgsx_db_process_action(string $action): void {
         'folder' => $_POST['folder'] ?? '',
         'platform_image' => $imageName,
         'file_name' => $fileName,
+        'screenscraper_system_id' => $_POST['screenscraper_system_id'] ?? '',
       ], $platformId > 0 ? $platformId : null);
       if (is_array($image)) {
         rgsx_catalog_db_upsert_platform_image($savedId, $image['name'], $image['data'], $image['mime']);
@@ -642,6 +643,22 @@ function rgsx_db_process_action(string $action): void {
     case 'platform_delete':
       rgsx_catalog_db_delete_platform_by_id((int)($_POST['platform_id'] ?? 0));
       rgsx_db_flash('Plateforme et ses jeux supprimés.');
+      rgsx_db_redirect('platforms');
+      break;
+    case 'screenscraper_matches_save':
+      $rawMatches = $_POST['screenscraper_matches'] ?? '';
+      if (!is_string($rawMatches) || strlen($rawMatches) > 131072) {
+        throw new InvalidArgumentException('Les correspondances ScreenScraper sont invalides ou trop volumineuses.');
+      }
+      $matches = json_decode($rawMatches, true, 512, JSON_THROW_ON_ERROR);
+      if (!is_array($matches)) {
+        throw new InvalidArgumentException('Les correspondances ScreenScraper sont invalides.');
+      }
+      $savedMatches = rgsx_catalog_db_apply_screenscraper_matches($matches);
+      $savedMessage = $savedMatches === 1
+        ? '1 ID ScreenScraper associé.'
+        : $savedMatches . ' ID ScreenScraper associés.';
+      rgsx_db_flash($savedMessage . ' Les ID déjà renseignés ont été conservés.');
       rgsx_db_redirect('platforms');
       break;
     case 'catalog_visibility':
@@ -947,17 +964,32 @@ try {
 
 $platformSearch = trim((string)($_GET['platform_search'] ?? ''));
 $platformPage = max(1, (int)($_GET['platform_page'] ?? 1));
-$platformSortOptions = ['name' => 'Plateforme', 'source' => 'Source', 'visibility' => 'Visibilité', 'folder' => 'Dossier', 'image' => 'Image', 'game_count' => 'Jeux'];
+$platformSortOptions = ['name' => 'Plateforme', 'source' => 'Source', 'visibility' => 'Visibilité', 'folder' => 'Dossier', 'screenscraper' => 'ID ScreenScraper', 'image' => 'Image', 'game_count' => 'Jeux'];
 $platformSort = (string)($_GET['platform_sort'] ?? 'sort_order');
 if (!array_key_exists($platformSort, $platformSortOptions) && $platformSort !== 'sort_order') {
   $platformSort = 'sort_order';
 }
 $platformDirection = strtolower((string)($_GET['platform_order'] ?? 'asc')) === 'desc' ? 'desc' : 'asc';
-$platformPerPage = 50;
+$platformPerPageOptions = ['50' => '50', '100' => '100', 'all' => 'Tous'];
+$platformPerPageChoice = (string)($_GET['platform_per_page'] ?? ($_SESSION['rgsx_db_platform_per_page'] ?? '50'));
+if (!array_key_exists($platformPerPageChoice, $platformPerPageOptions)) {
+  $platformPerPageChoice = '50';
+}
+$_SESSION['rgsx_db_platform_per_page'] = $platformPerPageChoice;
 $platformTotal = $dbReady ? rgsx_catalog_db_platform_count($platformSearch) : 0;
+$platformPerPage = $platformPerPageChoice === 'all' ? max(1, $platformTotal) : (int)$platformPerPageChoice;
 $platformPages = max(1, (int)ceil($platformTotal / $platformPerPage));
 $platformPage = min($platformPage, $platformPages);
 $platformRows = $dbReady ? rgsx_catalog_db_platform_summary($platformSearch, $platformPerPage, ($platformPage - 1) * $platformPerPage, $platformSort, $platformDirection) : [];
+$screenscraperMatchPlatforms = array_map(
+  static fn(array $platform): array => [
+    'id' => (int)$platform['id'],
+    'name' => rgsx_platform_display_name($platform['platform_name'] ?? '', $platform['source'] ?? ''),
+    'label' => rgsx_db_platform_label($platform),
+    'screenscraper_system_id' => $platform['screenscraper_system_id'] ?? null,
+  ],
+  $platformTemplateOptions
+);
 $platformSortUrl = static function (string $sort) use ($platformSearch, $platformSort, $platformDirection): string {
   $direction = $sort === $platformSort && $platformDirection === 'asc' ? 'desc' : 'asc';
   return '?' . http_build_query([
@@ -988,8 +1020,14 @@ if (!array_key_exists($gameSort, $gameSortOptions)) {
 $gameDirection = strtolower((string)($_GET['game_order'] ?? ($_SESSION['rgsx_db_game_order'] ?? 'asc'))) === 'desc' ? 'desc' : 'asc';
 $_SESSION['rgsx_db_game_sort'] = $gameSort;
 $_SESSION['rgsx_db_game_order'] = $gameDirection;
-$gamePerPage = 50;
+$gamePerPageOptions = ['50' => '50', '100' => '100', 'all' => 'Tous'];
+$gamePerPageChoice = (string)($_GET['game_per_page'] ?? ($_SESSION['rgsx_db_game_per_page'] ?? '50'));
+if (!array_key_exists($gamePerPageChoice, $gamePerPageOptions)) {
+  $gamePerPageChoice = '50';
+}
+$_SESSION['rgsx_db_game_per_page'] = $gamePerPageChoice;
 $gameTotal = $selectedPlatform ? rgsx_catalog_db_games_count_by_platform($selectedPlatformId, $gameSearch) : 0;
+$gamePerPage = $gamePerPageChoice === 'all' ? max(1, $gameTotal) : (int)$gamePerPageChoice;
 $gamePages = max(1, (int)ceil($gameTotal / $gamePerPage));
 $gamePage = min($gamePage, $gamePages);
 $gameRows = $selectedPlatform ? rgsx_catalog_db_games_page($selectedPlatformId, $gameSearch, $gamePerPage, ($gamePage - 1) * $gamePerPage, $gameSort, $gameDirection) : [];
@@ -1189,8 +1227,9 @@ $batoceraMergeSystems = array_filter(
               <div class="platform-editor-section-title">Informations de la plateforme</div>
               <div class="row g-3">
                 <div class="col-12 col-lg-5"><label class="form-label small" for="new-platform-name">Nom du système</label><input id="new-platform-name" class="form-control" name="platform_name" placeholder="Ex. PlayStation 2" required></div>
-                <div class="col-12 col-md-6 col-lg-3"><label class="form-label small" for="new-platform-source">Source</label><input id="new-platform-source" class="form-control" name="source" list="existing-platform-sources" placeholder="Choisir ou saisir"></div>
-                <div class="col-12 col-md-6 col-lg-4"><label class="form-label small" for="new-platform-folder">Dossier ROM</label><input id="new-platform-folder" class="form-control" name="folder" placeholder="Ex. ps2" required></div>
+                <div class="col-12 col-md-6 col-lg-2"><label class="form-label small" for="new-platform-source">Source</label><input id="new-platform-source" class="form-control" name="source" list="existing-platform-sources" placeholder="Choisir ou saisir"></div>
+                <div class="col-12 col-md-6 col-lg-3"><label class="form-label small" for="new-platform-folder">Dossier ROM</label><input id="new-platform-folder" class="form-control" name="folder" placeholder="Ex. ps2" required></div>
+                <div class="col-12 col-md-6 col-lg-2"><label class="form-label small" for="new-platform-screenscraper-id">ID ScreenScraper</label><input id="new-platform-screenscraper-id" class="form-control" type="number" name="screenscraper_system_id" min="1" step="1" inputmode="numeric" placeholder="Facultatif"></div>
               </div>
             </div>
           </div>
@@ -1246,9 +1285,28 @@ $batoceraMergeSystems = array_filter(
           </div>
         </div>
       <?php endif; ?>
+      <section class="panel p-3 p-md-4 mb-4" id="screenscraper-match-tool">
+        <div class="d-flex flex-wrap justify-content-between align-items-center gap-3">
+          <div>
+            <h3 class="h6 mb-1">Association ScreenScraper</h3>
+            <p class="small text-secondary mb-0">Compare les noms et noms courts officiels. Les correspondances uniques sont présélectionnées ; les suggestions approximatives restent à vérifier. Les ID déjà renseignés ne seront pas remplacés.</p>
+          </div>
+          <button class="btn btn-outline-primary" id="screenscraper-match-start" type="button">Proposer des correspondances</button>
+        </div>
+        <div class="small mt-3" id="screenscraper-match-status" role="status" aria-live="polite"></div>
+        <form method="post" id="screenscraper-match-save" class="d-none mt-3">
+          <input type="hidden" name="action" value="screenscraper_matches_save">
+          <input type="hidden" name="tab" value="platforms">
+          <input type="hidden" name="screenscraper_matches" id="screenscraper-matches-json" value="">
+          <div class="table-responsive" id="screenscraper-match-results"></div>
+          <div class="d-flex justify-content-end mt-3">
+            <button class="btn btn-success" id="screenscraper-match-submit" type="submit">Enregistrer les associations sélectionnées</button>
+          </div>
+        </form>
+      </section>
       <div class="table-responsive">
         <table class="table table-hover align-middle">
-          <thead><tr><?php echo rgsx_db_sort_header('Plateforme', 'name', $platformSort, $platformDirection, $platformSortUrl); ?><?php echo rgsx_db_sort_header('Source', 'source', $platformSort, $platformDirection, $platformSortUrl); ?><?php echo rgsx_db_sort_header('Visibilité', 'visibility', $platformSort, $platformDirection, $platformSortUrl); ?><?php echo rgsx_db_sort_header('Dossier', 'folder', $platformSort, $platformDirection, $platformSortUrl); ?><?php echo rgsx_db_sort_header('Image', 'image', $platformSort, $platformDirection, $platformSortUrl); ?><th class="text-end" scope="col" aria-sort="<?php echo $platformSort === 'game_count' ? ($platformDirection === 'asc' ? 'ascending' : 'descending') : 'none'; ?>"><a class="table-sort" href="<?php echo rgsx_db_h($platformSortUrl('game_count')); ?>">Jeux <span aria-hidden="true"><?php echo $platformSort === 'game_count' ? ($platformDirection === 'asc' ? '&uarr;' : '&darr;') : '&varr;'; ?></span></a></th><th class="text-end" scope="col">Actions</th></tr></thead>
+          <thead><tr><?php echo rgsx_db_sort_header('Plateforme', 'name', $platformSort, $platformDirection, $platformSortUrl); ?><?php echo rgsx_db_sort_header('Source', 'source', $platformSort, $platformDirection, $platformSortUrl); ?><?php echo rgsx_db_sort_header('Visibilité', 'visibility', $platformSort, $platformDirection, $platformSortUrl); ?><?php echo rgsx_db_sort_header('Dossier', 'folder', $platformSort, $platformDirection, $platformSortUrl); ?><?php echo rgsx_db_sort_header('ID ScreenScraper', 'screenscraper', $platformSort, $platformDirection, $platformSortUrl); ?><?php echo rgsx_db_sort_header('Image', 'image', $platformSort, $platformDirection, $platformSortUrl); ?><th class="text-end" scope="col" aria-sort="<?php echo $platformSort === 'game_count' ? ($platformDirection === 'asc' ? 'ascending' : 'descending') : 'none'; ?>"><a class="table-sort" href="<?php echo rgsx_db_h($platformSortUrl('game_count')); ?>">Jeux <span aria-hidden="true"><?php echo $platformSort === 'game_count' ? ($platformDirection === 'asc' ? '&uarr;' : '&darr;') : '&varr;'; ?></span></a></th><th class="text-end" scope="col">Actions</th></tr></thead>
           <tbody>
           <?php foreach ($platformRows as $row): ?>
             <tr>
@@ -1269,16 +1327,18 @@ $batoceraMergeSystems = array_filter(
                 </form>
               </td>
               <td><?php echo rgsx_db_h($row['folder']); ?></td>
+              <td><?php echo isset($row['screenscraper_system_id']) ? (int)$row['screenscraper_system_id'] : '-'; ?></td>
               <td><?php if ((string)$row['platform_image'] !== ''): ?><a href="?preview_db_image=<?php echo (int)$row['id']; ?>" target="_blank"><?php echo rgsx_db_h($row['platform_image']); ?></a><?php else: ?>-<?php endif; ?></td>
               <td class="text-end"><a href="?tab=games&platform_id=<?php echo (int)$row['id']; ?>" class="badge text-bg-light text-decoration-none"><?php echo (int)$row['game_count']; ?></a></td>
               <td class="text-end"><a class="btn btn-sm btn-outline-primary" href="?tab=games&platform_id=<?php echo (int)$row['id']; ?>">Jeux</a> <button class="btn btn-sm btn-outline-secondary" type="button" onclick="document.getElementById('edit-<?php echo (int)$row['id']; ?>').classList.toggle('d-none')">Modifier</button> <form method="post" class="d-inline" onsubmit="return confirm('Supprimer cette plateforme et ses jeux ?')"><input type="hidden" name="action" value="platform_delete"><input type="hidden" name="tab" value="platforms"><input type="hidden" name="platform_id" value="<?php echo (int)$row['id']; ?>"><button class="btn btn-sm btn-outline-danger">Supprimer</button></form></td>
             </tr>
-            <tr id="edit-<?php echo (int)$row['id']; ?>" class="d-none"><td colspan="7">
+            <tr id="edit-<?php echo (int)$row['id']; ?>" class="d-none"><td colspan="8">
               <form method="post" enctype="multipart/form-data" class="row g-2 align-items-end bg-light p-3 rounded">
                 <input type="hidden" name="action" value="platform_save"><input type="hidden" name="tab" value="platforms"><input type="hidden" name="platform_id" value="<?php echo (int)$row['id']; ?>"><input type="hidden" name="platform_image" value="<?php echo rgsx_db_h($row['platform_image']); ?>">
                 <div class="col-lg-3"><label class="form-label small">Nom</label><input class="form-control" name="platform_name" value="<?php echo rgsx_db_h(rgsx_platform_display_name($row['platform_name'], $row['source'] ?? '')); ?>" required></div>
                 <div class="col-lg-2"><label class="form-label small">Source</label><input class="form-control" name="source" list="existing-platform-sources" value="<?php echo rgsx_db_h($row['source'] ?? ''); ?>"></div>
                 <div class="col-lg-2"><label class="form-label small">Dossier</label><input class="form-control" name="folder" value="<?php echo rgsx_db_h($row['folder']); ?>" required></div>
+                <div class="col-lg-2"><label class="form-label small">ID ScreenScraper</label><input class="form-control" type="number" name="screenscraper_system_id" min="1" step="1" inputmode="numeric" value="<?php echo isset($row['screenscraper_system_id']) ? (int)$row['screenscraper_system_id'] : ''; ?>" placeholder="Facultatif"></div>
                 <div class="col-lg-3"><label class="form-label small">Remplacer l’image</label><input class="form-control" type="file" name="platform_image_file" accept="image/*"></div>
                 <div class="col-lg-3"><label class="form-label small">Choisir une image du catalogue</label><select class="form-select" name="platform_image_existing"><option value="">Conserver l’image actuelle</option><?php foreach ($platformImageOptions as $imageOption): ?><option value="<?php echo (int)$imageOption['id']; ?>"><?php echo rgsx_db_h(rgsx_db_platform_label($imageOption)); ?> — <?php echo rgsx_db_h($imageOption['asset_file_name'] ?: $imageOption['platform_image']); ?></option><?php endforeach; ?></select></div>
                 <div class="col-lg-2"><button class="btn btn-success w-100">Enregistrer</button></div>
@@ -1288,7 +1348,7 @@ $batoceraMergeSystems = array_filter(
           </tbody>
         </table>
       </div>
-      <div class="d-flex justify-content-between align-items-center"><span class="small text-secondary"><?php echo $platformTotal ? (($platformPage - 1) * $platformPerPage + 1) . ' à ' . min($platformPage * $platformPerPage, $platformTotal) . ' sur ' . $platformTotal : 'Aucune plateforme'; ?></span><div class="btn-group"><a class="btn btn-sm btn-outline-secondary <?php echo $platformPage <= 1 ? 'disabled' : ''; ?>" href="<?php echo rgsx_db_h($platformPageUrl(max(1, $platformPage - 1))); ?>">Précédent</a><span class="btn btn-sm btn-secondary">Page <?php echo $platformPage; ?>/<?php echo $platformPages; ?></span><a class="btn btn-sm btn-outline-secondary <?php echo $platformPage >= $platformPages ? 'disabled' : ''; ?>" href="<?php echo rgsx_db_h($platformPageUrl(min($platformPages, $platformPage + 1))); ?>">Suivant</a></div></div>
+      <div class="d-flex flex-wrap justify-content-between align-items-center gap-2"><div class="d-flex flex-wrap align-items-center gap-3"><span class="small text-secondary"><?php echo $platformTotal ? (($platformPage - 1) * $platformPerPage + 1) . ' à ' . min($platformPage * $platformPerPage, $platformTotal) . ' sur ' . $platformTotal : 'Aucune plateforme'; ?></span><form method="get" class="d-flex align-items-center gap-2"><input type="hidden" name="tab" value="platforms"><input type="hidden" name="platform_search" value="<?php echo rgsx_db_h($platformSearch); ?>"><input type="hidden" name="platform_sort" value="<?php echo rgsx_db_h($platformSort); ?>"><input type="hidden" name="platform_order" value="<?php echo rgsx_db_h($platformDirection); ?>"><label class="small text-secondary" for="platform-per-page">Par page</label><select class="form-select form-select-sm w-auto" id="platform-per-page" name="platform_per_page" onchange="this.form.submit()"><?php foreach ($platformPerPageOptions as $perPageValue => $perPageLabel): ?><option value="<?php echo rgsx_db_h((string)$perPageValue); ?>" <?php echo $platformPerPageChoice === (string)$perPageValue ? 'selected' : ''; ?>><?php echo rgsx_db_h($perPageLabel); ?></option><?php endforeach; ?></select></form></div><div class="btn-group"><a class="btn btn-sm btn-outline-secondary <?php echo $platformPage <= 1 ? 'disabled' : ''; ?>" href="<?php echo rgsx_db_h($platformPageUrl(max(1, $platformPage - 1))); ?>">Précédent</a><span class="btn btn-sm btn-secondary">Page <?php echo $platformPage; ?>/<?php echo $platformPages; ?></span><a class="btn btn-sm btn-outline-secondary <?php echo $platformPage >= $platformPages ? 'disabled' : ''; ?>" href="<?php echo rgsx_db_h($platformPageUrl(min($platformPages, $platformPage + 1))); ?>">Suivant</a></div></div>
     </section>
   <?php endif; ?>
 
@@ -1299,7 +1359,7 @@ $batoceraMergeSystems = array_filter(
         <form method="get" class="row g-2 align-items-end mb-3"><input type="hidden" name="tab" value="games"><input type="hidden" name="platform_id" value="<?php echo $selectedPlatformId; ?>"><input type="hidden" name="game_search" value="<?php echo rgsx_db_h($gameSearch); ?>"><div class="col-sm-4 col-md-3"><label class="form-label small mb-1" for="game-sort">Trier par</label><select class="form-select form-select-sm" id="game-sort" name="game_sort"><?php foreach ($gameSortOptions as $sortKey => $sortLabel): ?><option value="<?php echo rgsx_db_h($sortKey); ?>" <?php echo $gameSort === $sortKey ? 'selected' : ''; ?>><?php echo rgsx_db_h($sortLabel); ?></option><?php endforeach; ?></select></div><div class="col-sm-4 col-md-3"><label class="form-label small mb-1" for="game-order">Ordre</label><select class="form-select form-select-sm" id="game-order" name="game_order"><option value="asc" <?php echo $gameDirection === 'asc' ? 'selected' : ''; ?>>Croissant</option><option value="desc" <?php echo $gameDirection === 'desc' ? 'selected' : ''; ?>>Décroissant</option></select></div><div class="col-sm-4 col-md-2"><button class="btn btn-sm btn-outline-primary w-100">Trier</button></div></form>
         <div class="panel p-3 mb-3" style="box-shadow:none;background:#f8fbfa"><div class="d-flex justify-content-between align-items-center mb-2"><h3 class="h6 mb-0">Ajouter dans <?php echo rgsx_db_h(rgsx_db_platform_label($selectedPlatform)); ?></h3><form method="post" onsubmit="return confirm('Supprimer tous les jeux de cette plateforme ?')"><input type="hidden" name="action" value="game_clear"><input type="hidden" name="tab" value="games"><input type="hidden" name="platform_id" value="<?php echo $selectedPlatformId; ?>"><button class="btn btn-sm btn-outline-danger">Vider la plateforme</button></form></div><form method="post" class="row g-2 align-items-end"><input type="hidden" name="action" value="game_add"><input type="hidden" name="tab" value="games"><input type="hidden" name="platform_id" value="<?php echo $selectedPlatformId; ?>"><div class="col-lg-4"><label class="form-label small">Nom</label><input class="form-control" name="game_name" required></div><div class="col-lg-5"><label class="form-label small">URL</label><input class="form-control" name="game_url"></div><div class="col-lg-2"><label class="form-label small">Taille</label><input class="form-control" name="game_size"></div><div class="col-lg-1"><button class="btn btn-primary w-100">Ajouter</button></div></form></div>
         <div class="table-responsive"><table class="table table-sm table-hover"><thead><tr><?php echo rgsx_db_sort_header('Nom', 'name', $gameSort, $gameDirection, $gameSortUrl); ?><?php echo rgsx_db_sort_header('URL', 'url', $gameSort, $gameDirection, $gameSortUrl); ?><?php echo rgsx_db_sort_header('Taille', 'size', $gameSort, $gameDirection, $gameSortUrl); ?><?php echo rgsx_db_sort_header('Mis à jour', 'updated_at', $gameSort, $gameDirection, $gameSortUrl); ?><th scope="col">Actions</th></tr></thead><tbody><?php foreach ($gameRows as $game): ?><tr><td><?php echo rgsx_db_h($game['name']); ?></td><td class="url-cell" title="<?php echo rgsx_db_h($game['url']); ?>"><?php echo rgsx_db_h($game['url']); ?></td><td><?php echo rgsx_db_h($game['size']); ?></td><td class="small text-secondary"><?php echo rgsx_db_h($game['updated_at']); ?></td><td class="text-end"><details><summary class="btn btn-sm btn-outline-secondary">Modifier</summary><form method="post" class="row g-2 mt-2 text-start"><input type="hidden" name="action" value="game_update"><input type="hidden" name="tab" value="games"><input type="hidden" name="game_id" value="<?php echo (int)$game['id']; ?>"><input type="hidden" name="platform_id" value="<?php echo $selectedPlatformId; ?>"><div class="col-12"><input class="form-control form-control-sm" name="game_name" value="<?php echo rgsx_db_h($game['name']); ?>" required></div><div class="col-12"><input class="form-control form-control-sm" name="game_url" value="<?php echo rgsx_db_h($game['url']); ?>"></div><div class="col-8"><input class="form-control form-control-sm" name="game_size" value="<?php echo rgsx_db_h($game['size']); ?>"></div><div class="col-4"><button class="btn btn-sm btn-success w-100">Sauver</button></div></form></details> <form method="post" class="d-inline" onsubmit="return confirm('Supprimer cette ligne ?')"><input type="hidden" name="action" value="game_delete"><input type="hidden" name="tab" value="games"><input type="hidden" name="game_id" value="<?php echo (int)$game['id']; ?>"><input type="hidden" name="platform_id" value="<?php echo $selectedPlatformId; ?>"><button class="btn btn-sm btn-outline-danger">Supprimer</button></form></td></tr><?php endforeach; ?></tbody></table></div>
-        <div class="d-flex justify-content-between align-items-center"><span class="small text-secondary"><?php echo $gameTotal ? (($gamePage - 1) * $gamePerPage + 1) . ' à ' . min($gamePage * $gamePerPage, $gameTotal) . ' sur ' . $gameTotal : 'Aucun jeu'; ?></span><div class="btn-group"><a class="btn btn-sm btn-outline-secondary <?php echo $gamePage <= 1 ? 'disabled' : ''; ?>" href="<?php echo rgsx_db_h($gamePageUrl(max(1, $gamePage - 1))); ?>">Précédent</a><span class="btn btn-sm btn-secondary">Page <?php echo $gamePage; ?>/<?php echo $gamePages; ?></span><a class="btn btn-sm btn-outline-secondary <?php echo $gamePage >= $gamePages ? 'disabled' : ''; ?>" href="<?php echo rgsx_db_h($gamePageUrl(min($gamePages, $gamePage + 1))); ?>">Suivant</a></div></div>
+        <div class="d-flex flex-wrap justify-content-between align-items-center gap-2"><div class="d-flex flex-wrap align-items-center gap-3"><span class="small text-secondary"><?php echo $gameTotal ? (($gamePage - 1) * $gamePerPage + 1) . ' à ' . min($gamePage * $gamePerPage, $gameTotal) . ' sur ' . $gameTotal : 'Aucun jeu'; ?></span><form method="get" class="d-flex align-items-center gap-2"><input type="hidden" name="tab" value="games"><input type="hidden" name="platform_id" value="<?php echo $selectedPlatformId; ?>"><input type="hidden" name="game_search" value="<?php echo rgsx_db_h($gameSearch); ?>"><input type="hidden" name="game_sort" value="<?php echo rgsx_db_h($gameSort); ?>"><input type="hidden" name="game_order" value="<?php echo rgsx_db_h($gameDirection); ?>"><label class="small text-secondary" for="game-per-page">Par page</label><select class="form-select form-select-sm w-auto" id="game-per-page" name="game_per_page" onchange="this.form.submit()"><?php foreach ($gamePerPageOptions as $perPageValue => $perPageLabel): ?><option value="<?php echo rgsx_db_h((string)$perPageValue); ?>" <?php echo $gamePerPageChoice === (string)$perPageValue ? 'selected' : ''; ?>><?php echo rgsx_db_h($perPageLabel); ?></option><?php endforeach; ?></select></form></div><div class="btn-group"><a class="btn btn-sm btn-outline-secondary <?php echo $gamePage <= 1 ? 'disabled' : ''; ?>" href="<?php echo rgsx_db_h($gamePageUrl(max(1, $gamePage - 1))); ?>">Précédent</a><span class="btn btn-sm btn-secondary">Page <?php echo $gamePage; ?>/<?php echo $gamePages; ?></span><a class="btn btn-sm btn-outline-secondary <?php echo $gamePage >= $gamePages ? 'disabled' : ''; ?>" href="<?php echo rgsx_db_h($gamePageUrl(min($gamePages, $gamePage + 1))); ?>">Suivant</a></div></div>
       <?php else: ?><div class="alert alert-info">Ouvre une base contenant des plateformes pour commencer.</div><?php endif; ?>
     </section>
   <?php endif; ?>
@@ -1319,6 +1379,233 @@ $batoceraMergeSystems = array_filter(
 <script>
   const managerCsrfToken = <?php echo json_encode($csrfToken, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT); ?>;
   const batoceraMergeSystems = <?php echo json_encode(array_values($batoceraMergeSystems), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE); ?>;
+  const screenscraperMatchPlatforms = <?php echo json_encode($screenscraperMatchPlatforms, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE); ?>;
+  const screenScraperMatchStart = document.getElementById('screenscraper-match-start');
+  const screenScraperMatchStatus = document.getElementById('screenscraper-match-status');
+  const screenScraperMatchForm = document.getElementById('screenscraper-match-save');
+  const screenScraperMatchResults = document.getElementById('screenscraper-match-results');
+
+  function screenScraperNormalize(value) {
+    return String(value || '')
+      .normalize('NFKD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '');
+  }
+
+  function screenScraperSimilarity(left, right) {
+    const leftKey = screenScraperNormalize(left);
+    const rightKey = screenScraperNormalize(right);
+    if (!leftKey || !rightKey) return 0;
+    if (leftKey === rightKey) return 1;
+    if (Math.min(leftKey.length, rightKey.length) >= 4 && (leftKey.includes(rightKey) || rightKey.includes(leftKey))) return 0.78;
+
+    const words = value => new Set(String(value || '')
+      .normalize('NFKD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter(word => word.length > 1));
+    const leftWords = words(left);
+    const rightWords = words(right);
+    if (!leftWords.size || !rightWords.size) return 0;
+    let overlap = 0;
+    leftWords.forEach(word => { if (rightWords.has(word)) overlap += 1; });
+    return (2 * overlap) / (leftWords.size + rightWords.size);
+  }
+
+  function screenScraperCandidateLabel(system) {
+    const names = [system.name, system.short_name].filter(Boolean);
+    return `#${system.id} — ${names.join(' / ')}`;
+  }
+
+  function screenScraperCandidatesFor(platform, systems, exactIndex) {
+    const key = screenScraperNormalize(platform.name);
+    const exactIds = key ? Array.from(exactIndex.get(key) || []) : [];
+    if (exactIds.length) {
+      return {
+        exact: true,
+        candidates: exactIds.map(id => systems.get(id)).filter(Boolean),
+      };
+    }
+
+    const candidates = [];
+    systems.forEach(system => {
+      const score = Math.max(
+        screenScraperSimilarity(platform.name, system.name),
+        screenScraperSimilarity(platform.name, system.short_name)
+      );
+      if (score >= 0.4) candidates.push({ system, score });
+    });
+    candidates.sort((left, right) => right.score - left.score || left.system.name.localeCompare(right.system.name));
+    return {
+      exact: false,
+      candidates: candidates.slice(0, 5).map(item => item.system),
+      scores: new Map(candidates.slice(0, 5).map(item => [item.system.id, item.score])),
+    };
+  }
+
+  function screenScraperRenderMatches(sourceSystems) {
+    const systems = new Map();
+    const exactIndex = new Map();
+    sourceSystems.forEach(raw => {
+      const id = Number(raw.id);
+      if (!Number.isSafeInteger(id) || id <= 0) return;
+      const system = {
+        id,
+        name: String(raw.name || ''),
+        short_name: String(raw.short_name || ''),
+      };
+      systems.set(id, system);
+      [system.name, system.short_name].forEach(name => {
+        const key = screenScraperNormalize(name);
+        if (!key) return;
+        if (!exactIndex.has(key)) exactIndex.set(key, new Set());
+        exactIndex.get(key).add(id);
+      });
+    });
+
+    const missing = screenscraperMatchPlatforms.filter(platform => !(Number(platform.screenscraper_system_id) > 0));
+    screenScraperMatchForm.classList.remove('d-none');
+    screenScraperMatchResults.replaceChildren();
+    if (!missing.length) {
+      screenScraperMatchStatus.textContent = 'Toutes les plateformes ont déjà un ID ScreenScraper.';
+      screenScraperMatchForm.classList.add('d-none');
+      return;
+    }
+
+    const table = document.createElement('table');
+    table.className = 'table table-sm table-hover align-middle mb-0';
+    table.innerHTML = '<thead><tr><th>Plateforme</th><th>Évaluation</th><th>Association proposée / à valider</th></tr></thead>';
+    const body = document.createElement('tbody');
+    let exactCount = 0;
+    let reviewCount = 0;
+    let unmatchedCount = 0;
+
+    missing.forEach(platform => {
+      const match = screenScraperCandidatesFor(platform, systems, exactIndex);
+      const candidates = match.candidates;
+      const isExact = match.exact && candidates.length === 1;
+      if (isExact) exactCount += 1;
+      else if (candidates.length) reviewCount += 1;
+      else unmatchedCount += 1;
+
+      const row = document.createElement('tr');
+      row.dataset.platformId = String(platform.id);
+      row.dataset.exact = isExact ? '1' : '0';
+      const nameCell = document.createElement('td');
+      nameCell.textContent = platform.label || platform.name;
+      const statusCell = document.createElement('td');
+      statusCell.textContent = isExact
+        ? 'Correspondance exacte unique'
+        : match.exact ? 'Correspondances exactes multiples — à valider'
+        : candidates.length ? 'Suggestion à vérifier' : 'Aucune proposition';
+      const choiceCell = document.createElement('td');
+      if (candidates.length) {
+        const controls = document.createElement('div');
+        controls.className = 'd-flex flex-wrap align-items-center gap-2';
+        const checkbox = document.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.className = 'form-check-input mt-0';
+        checkbox.checked = isExact;
+        checkbox.setAttribute('aria-label', `Associer ${platform.label || platform.name}`);
+        const select = document.createElement('select');
+        select.className = 'form-select form-select-sm';
+        select.dataset.systemId = '';
+        if (!isExact) select.add(new Option('Choisir pour valider', ''));
+        candidates.forEach(system => {
+          const score = match.scores?.get(system.id);
+          const label = score === undefined ? screenScraperCandidateLabel(system) : `${screenScraperCandidateLabel(system)} — suggestion ${Math.round(score * 100)} %`;
+          select.add(new Option(label, String(system.id)));
+        });
+        if (isExact) select.value = String(candidates[0].id);
+        controls.append(checkbox, select);
+        choiceCell.append(controls);
+      } else {
+        choiceCell.textContent = 'À renseigner manuellement';
+      }
+      row.append(nameCell, statusCell, choiceCell);
+      body.append(row);
+    });
+
+    table.append(body);
+    screenScraperMatchResults.append(table);
+    screenScraperMatchStatus.textContent = `${exactCount} correspondance(s) exacte(s) pré-cochée(s), ${reviewCount} suggestion(s) à vérifier, ${unmatchedCount} plateforme(s) sans proposition. Vérifie les sélections avant de les enregistrer.`;
+  }
+
+  if (screenScraperMatchStart && screenScraperMatchStatus && screenScraperMatchForm && screenScraperMatchResults) {
+    screenScraperMatchStart.addEventListener('click', async () => {
+      screenScraperMatchStart.disabled = true;
+      screenScraperMatchStatus.textContent = 'Récupération de la liste officielle des systèmes ScreenScraper…';
+      screenScraperMatchForm.classList.add('d-none');
+      const proxyUrl = new URL('rgsx_screenscraper_api.php', window.location.href);
+      const requestId = window.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+      const controller = new AbortController();
+      const timeout = window.setTimeout(() => controller.abort(), 30000);
+      try {
+        console.info('[RGSX ScreenScraper matcher] Requête envoyée au proxy', { endpoint: proxyUrl.href, requestId });
+        const response = await fetch(proxyUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          cache: 'no-store',
+          signal: controller.signal,
+          body: JSON.stringify({ action: 'system_list', request_id: requestId }),
+        });
+        const responseText = await response.text();
+        let payload;
+        try {
+          payload = JSON.parse(responseText);
+        } catch {
+          throw new Error(`Réponse non JSON (HTTP ${response.status}, ${response.headers.get('content-type') || 'type inconnu'}).`);
+        }
+        if (!payload || typeof payload !== 'object') {
+          throw new Error(`Réponse ScreenScraper invalide (HTTP ${response.status}).`);
+        }
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status}${payload.error ? ` : ${payload.error}` : ''}`);
+        }
+        if (payload.success !== true || !Array.isArray(payload.systems) || payload.systems.length === 0) {
+          throw new Error(payload.error || `HTTP ${response.status}`);
+        }
+        console.info(`[RGSX ScreenScraper matcher] ${payload.systems.length} systèmes reçus.`);
+        screenScraperRenderMatches(payload.systems);
+      } catch (error) {
+        const detail = error?.name === 'AbortError'
+          ? 'Délai dépassé après 30 secondes.'
+          : error instanceof Error ? error.message : String(error);
+        console.error('[RGSX ScreenScraper matcher] Échec de la requête', { endpoint: proxyUrl.href, requestId, error });
+        screenScraperMatchStatus.textContent = `Impossible de récupérer la liste ScreenScraper : ${detail} (proxy : ${proxyUrl.pathname}, référence : ${requestId}). Tu peux réessayer.`;
+      } finally {
+        window.clearTimeout(timeout);
+        screenScraperMatchStart.disabled = false;
+      }
+    });
+
+    screenScraperMatchForm.addEventListener('submit', event => {
+      const matches = [];
+      let missingChoice = false;
+      screenScraperMatchForm.querySelectorAll('tbody tr').forEach(row => {
+        const checkbox = row.querySelector('input[type="checkbox"]');
+        if (!checkbox?.checked) return;
+        const select = row.querySelector('select');
+        const systemId = Number(select?.value);
+        if (!Number.isSafeInteger(systemId) || systemId <= 0) {
+          missingChoice = true;
+          return;
+        }
+        matches.push({ platform_id: Number(row.dataset.platformId), system_id: systemId });
+      });
+      if (missingChoice || matches.length === 0) {
+        event.preventDefault();
+        screenScraperMatchStatus.textContent = missingChoice
+          ? 'Choisis un système ScreenScraper pour chaque ligne cochée.'
+          : 'Coche au moins une association à enregistrer.';
+        return;
+      }
+      document.getElementById('screenscraper-matches-json').value = JSON.stringify(matches);
+    });
+  }
+
   document.querySelectorAll('form').forEach(form => {
     const action = form.querySelector('input[name="action"]')?.value;
     if (action !== 'scrape_merge' && action !== 'scrape_merge_all') return;
