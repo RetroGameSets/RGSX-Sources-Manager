@@ -362,6 +362,184 @@ function rgsx_db_scrape_extensions(string $raw): array {
   }, preg_split('/[,;\s]+/', $raw) ?: []))));
 }
 
+function rgsx_db_is_theromdepot_documentation_url(string $url): bool {
+  $parts = parse_url(trim($url));
+  if (!is_array($parts)
+    || strtolower((string)($parts['scheme'] ?? '')) !== 'https'
+    || strtolower((string)($parts['host'] ?? '')) !== 'theromdepot.com'
+    || isset($parts['user'])
+    || isset($parts['pass'])
+    || isset($parts['query'])
+    || isset($parts['fragment'])
+    || (isset($parts['port']) && (int)$parts['port'] !== 443)) {
+    return false;
+  }
+
+  return rtrim(rawurldecode((string)($parts['path'] ?? '')), '/') === '/[Documentation]';
+}
+
+function rgsx_db_theromdepot_cookie_from_upload(): string {
+  $upload = $_FILES['theromdepot_session_file'] ?? null;
+  if (!is_array($upload) || (int)($upload['error'] ?? UPLOAD_ERR_NO_FILE) === UPLOAD_ERR_NO_FILE) {
+    throw new RuntimeException('Pour scraper TheRomDepot, dépose le fichier theromdepot_session.json.');
+  }
+  if ((int)($upload['error'] ?? UPLOAD_ERR_OK) !== UPLOAD_ERR_OK) {
+    throw new RuntimeException('Le fichier de session TheRomDepot n’a pas pu être transféré.');
+  }
+  if (strtolower((string)pathinfo((string)($upload['name'] ?? ''), PATHINFO_EXTENSION)) !== 'json') {
+    throw new RuntimeException('La session TheRomDepot doit être un fichier JSON.');
+  }
+
+  $temporaryPath = (string)($upload['tmp_name'] ?? '');
+  $fileSize = $temporaryPath !== '' ? @filesize($temporaryPath) : false;
+  if (!is_string($temporaryPath) || $temporaryPath === '' || $fileSize === false || $fileSize > 65536) {
+    throw new RuntimeException('Le fichier de session TheRomDepot est invalide ou trop volumineux (maximum 64 Ko).');
+  }
+  $contents = @file_get_contents($temporaryPath);
+  if (!is_string($contents) || $contents === '') {
+    throw new RuntimeException('Le fichier de session TheRomDepot est vide ou illisible.');
+  }
+  try {
+    $payload = json_decode($contents, true, 32, JSON_THROW_ON_ERROR);
+  } catch (JsonException $exception) {
+    throw new RuntimeException('Le fichier de session TheRomDepot contient un JSON invalide.');
+  }
+  if (!is_array($payload) || ($payload['version'] ?? null) !== 1 || !is_array($payload['cookies'] ?? null)) {
+    throw new RuntimeException('Format de session TheRomDepot non reconnu.');
+  }
+
+  $pairs = [];
+  $allowedDomains = ['theromdepot.com', 'www.theromdepot.com'];
+  foreach ($payload['cookies'] as $cookie) {
+    if (!is_array($cookie)) {
+      continue;
+    }
+    $name = $cookie['name'] ?? null;
+    $value = $cookie['value'] ?? null;
+    $domain = strtolower(ltrim((string)($cookie['domain'] ?? ''), '.'));
+    $path = (string)($cookie['path'] ?? '/');
+    $expires = $cookie['expires'] ?? null;
+    if (!is_string($name)
+      || !preg_match('/^[A-Za-z0-9!#$%&*+\-.^_`|~]+$/D', $name)
+      || !is_string($value)
+      || preg_match('/[\x00-\x20\x7f;]/', $value)
+      || !in_array($domain, $allowedDomains, true)
+      || ($path !== '/' && !str_starts_with($path, '/api'))
+      || ($expires !== null && (!is_numeric($expires) || (int)$expires <= time()))) {
+      continue;
+    }
+    $pairs[$name] = $value;
+  }
+  if (!$pairs) {
+    throw new RuntimeException('Aucun cookie TheRomDepot valide n’a été trouvé dans le fichier.');
+  }
+  return implode('; ', array_map(
+    static fn(string $name, string $value): string => $name . '=' . $value,
+    array_keys($pairs),
+    array_values($pairs)
+  ));
+}
+
+function rgsx_db_theromdepot_documentation_rows(array $catalog): array {
+  $rootChildren = $catalog['children'] ?? null;
+  if (!is_array($rootChildren)) {
+    throw new RuntimeException('Le catalogue TheRomDepot ne contient pas de liste de fichiers.');
+  }
+  $documentation = null;
+  foreach ($rootChildren as $child) {
+    if (is_array($child)
+      && ($child['name'] ?? '') === '[Documentation]'
+      && ($child['type'] ?? '') === 'directory') {
+      $documentation = $child;
+      break;
+    }
+  }
+  if (!is_array($documentation)) {
+    throw new RuntimeException('Le dossier [Documentation] est absent du catalogue TheRomDepot.');
+  }
+
+  $rows = [];
+  $visited = 0;
+  $walk = static function(array $node, int $depth) use (&$walk, &$rows, &$visited): void {
+    if ($depth > 32 || ++$visited > 50000) {
+      throw new RuntimeException('Le catalogue TheRomDepot dépasse les limites de parcours.');
+    }
+
+    if (($node['type'] ?? '') === 'file') {
+      $rawPath = str_replace('\\', '/', (string)($node['path'] ?? ''));
+      $segments = array_values(array_filter(explode('/', trim($rawPath, '/')), static fn(string $part): bool => $part !== ''));
+      if (($segments[0] ?? '') === 'files') {
+        array_shift($segments);
+      }
+      if (($segments[0] ?? '') !== '[Documentation]'
+        || count($segments) < 2
+        || strtolower((string)pathinfo((string)end($segments), PATHINFO_EXTENSION)) !== 'txt'
+        || in_array('.', $segments, true)
+        || in_array('..', $segments, true)) {
+        return;
+      }
+
+      $relativeSegments = array_slice($segments, 1);
+      $fileName = (string)end($relativeSegments);
+      $name = implode(' - ', $relativeSegments);
+      if ($fileName === '' || $name === '') {
+        return;
+      }
+      $downloadPath = implode('/', array_map('rawurlencode', $segments));
+      $downloadUrl = 'https://theromdepot.com/api/download/' . $downloadPath;
+      $size = is_numeric($node['size'] ?? null) ? format_bytes((float)$node['size']) : '';
+      $rows[] = [$name, $downloadUrl, $size];
+      if (count($rows) > 5000) {
+        throw new RuntimeException('Le dossier TheRomDepot contient trop de fichiers texte à traiter.');
+      }
+      return;
+    }
+
+    $children = $node['children'] ?? [];
+    if (!is_array($children)) {
+      return;
+    }
+    foreach ($children as $child) {
+      if (is_array($child)) {
+        $walk($child, $depth + 1);
+      }
+    }
+  };
+  $walk($documentation, 0);
+  return $rows;
+}
+
+function rgsx_db_scrape_theromdepot_documentation(string $cookieHeader): array {
+  $headers = ['Accept: application/json', 'Cookie: ' . $cookieHeader];
+  $auth = http_fetch('https://theromdepot.com/api/checkLoginStatus', 20, $headers);
+  $authStatus = (int)($auth['status'] ?? 0);
+  $authPayload = json_decode((string)($auth['body'] ?? ''), true);
+  if ($authStatus !== 200 || !is_array($authPayload) || trim((string)($authPayload['username'] ?? '')) === '') {
+    throw new RuntimeException(
+      'La session TheRomDepot est invalide ou expirée (HTTP ' . $authStatus . '). Dépose un fichier theromdepot_session.json à jour.'
+    );
+  }
+
+  $response = http_fetch('https://theromdepot.com/api/getContents', 45, $headers);
+  $status = (int)($response['status'] ?? 0);
+  $body = (string)($response['body'] ?? '');
+  if ($status !== 200 || $body === '') {
+    throw new RuntimeException('Impossible de lire le catalogue TheRomDepot (HTTP ' . $status . ').');
+  }
+  if (strlen($body) > 67108864) {
+    throw new RuntimeException('La réponse du catalogue TheRomDepot dépasse la limite de 64 Mo.');
+  }
+  try {
+    $catalog = json_decode($body, true, 128, JSON_THROW_ON_ERROR);
+  } catch (JsonException $exception) {
+    throw new RuntimeException('La réponse du catalogue TheRomDepot n’est pas un JSON valide.');
+  }
+  if (!is_array($catalog)) {
+    throw new RuntimeException('Format de catalogue TheRomDepot non reconnu.');
+  }
+  return rgsx_db_theromdepot_documentation_rows($catalog);
+}
+
 function rgsx_db_scrape(array $post): array {
   $validExtensions = rgsx_db_scrape_extensions((string)($post['extensions'] ?? ''));
   $urls = trim((string)($post['urls'] ?? ''));
@@ -406,7 +584,28 @@ function rgsx_db_scrape(array $post): array {
     }
   }
 
+  $theromDepotScraped = false;
   foreach ($inputs as $input) {
+    if (rgsx_db_is_theromdepot_documentation_url($input)) {
+      if ($theromDepotScraped) {
+        continue;
+      }
+      $theromDepotScraped = true;
+      $label = 'TheRomDepot [Documentation] (.txt)';
+      try {
+        $cookieHeader = rgsx_db_theromdepot_cookie_from_upload();
+        $rows = rgsx_db_scrape_theromdepot_documentation($cookieHeader);
+        $results[] = [
+          'label' => $label,
+          'rows' => $rows,
+          'status' => $rows ? 'ok' : 'Aucun fichier .txt dans [Documentation]',
+        ];
+      } catch (Throwable $exception) {
+        $results[] = ['label' => $label, 'rows' => [], 'status' => $exception->getMessage()];
+      }
+      continue;
+    }
+
     $piped = parse_piped_source_row($input, $validExtensions);
     if (is_array($piped)) {
       $directRows[] = $piped;
@@ -1367,7 +1566,7 @@ $batoceraMergeSystems = array_filter(
   <?php if ($activeTab === 'scrape'): ?>
     <section class="panel p-4">
       <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3"><div><h2 class="h4 mb-1">Scraper et fusionner</h2><div class="text-secondary">Les résultats restent en attente jusqu’à ce que tu choisisses leur plateforme cible.</div></div><?php if ($lastScrape): ?><form method="post"><input type="hidden" name="action" value="scrape_clear"><input type="hidden" name="tab" value="scrape"><button class="btn btn-sm btn-outline-secondary">Effacer les résultats</button></form><?php endif; ?></div>
-      <form method="post" enctype="multipart/form-data" class="row g-3 mb-4"><input type="hidden" name="action" value="scrape"><input type="hidden" name="tab" value="scrape"><div class="col-lg-8"><label class="form-label">URLs, HTML ou lignes nom|title_id|url</label><textarea class="form-control" name="urls" rows="7" placeholder="Une URL par ligne"></textarea><div class="form-text">Les pages Archive.org, 1fichier, Myrient, EdgeEmu, Vimm et les torrents restent pris en charge.</div></div><div class="col-lg-4"><label class="form-label">Fichier JSON de jeux</label><input type="file" class="form-control mb-3" name="games_json_file" accept=".json,application/json"><label class="form-label">Fichier de liens</label><input type="file" class="form-control mb-3" name="urls_file" accept=".txt,.csv,.list,text/plain"><label class="form-label">Fichier torrent local</label><input type="file" class="form-control mb-3" name="torrent_file" accept=".torrent,application/x-bittorrent"><label class="form-label">Extensions à garder</label><input class="form-control mb-3" name="extensions" value="7z,bin,chd,cso,cue,exe,iso,nca,nes,nsp,nro,rom,rvz,sfc,smc,squashfs,wia,wsquashfs,xci,zip"><label class="form-label">Mot de passe 1fichier</label><input class="form-control mb-3" type="password" name="scrape_password"><label class="form-label">Cookies optionnels</label><textarea class="form-control" name="scrape_cookies" rows="2"><?php echo rgsx_db_h($_SESSION['scrape_cookies'] ?? ''); ?></textarea><div class="form-check mt-2"><input class="form-check-input" type="checkbox" name="remember_cookies" id="remember-cookies"><label class="form-check-label" for="remember-cookies">Mémoriser pour cette session</label></div></div><div class="col-12"><button class="btn btn-primary">Lancer le scrape</button></div></form>
+      <form method="post" enctype="multipart/form-data" class="row g-3 mb-4"><input type="hidden" name="action" value="scrape"><input type="hidden" name="tab" value="scrape"><div class="col-lg-8"><label class="form-label">URLs, HTML ou lignes nom|title_id|url</label><textarea class="form-control" name="urls" rows="7" placeholder="Une URL par ligne"></textarea><div class="form-text">Les pages Archive.org, 1fichier, Myrient, EdgeEmu, Vimm et les torrents restent pris en charge. Pour TheRomDepot, ajoute https://theromdepot.com/[Documentation] et dépose la session ci-contre ; seuls les fichiers .txt sont listés.</div></div><div class="col-lg-4"><label class="form-label">Fichier JSON de jeux</label><input type="file" class="form-control mb-3" name="games_json_file" accept=".json,application/json"><label class="form-label">Fichier de liens</label><input type="file" class="form-control mb-3" name="urls_file" accept=".txt,.csv,.list,text/plain"><label class="form-label">Fichier torrent local</label><input type="file" class="form-control mb-3" name="torrent_file" accept=".torrent,application/x-bittorrent"><label class="form-label">Session TheRomDepot (si URL [Documentation])</label><input type="file" class="form-control mb-1" name="theromdepot_session_file" accept=".json,application/json"><div class="form-text mb-3">Dépose le fichier theromdepot_session.json de RGSX. Le cookie est utilisé pour ce scrape uniquement et n’est pas affiché ni mémorisé.</div><label class="form-label">Extensions à garder</label><input class="form-control mb-3" name="extensions" value="7z,bin,chd,cso,cue,exe,iso,nca,nes,nsp,nro,rom,rvz,sfc,smc,squashfs,wia,wsquashfs,xci,zip"><label class="form-label">Mot de passe 1fichier</label><input class="form-control mb-3" type="password" name="scrape_password"><label class="form-label">Cookies optionnels</label><textarea class="form-control" name="scrape_cookies" rows="2"><?php echo rgsx_db_h($_SESSION['scrape_cookies'] ?? ''); ?></textarea><div class="form-check mt-2"><input class="form-check-input" type="checkbox" name="remember_cookies" id="remember-cookies"><label class="form-check-label" for="remember-cookies">Mémoriser pour cette session</label></div></div><div class="col-12"><button class="btn btn-primary">Lancer le scrape</button></div></form>
       <?php if ($lastScrape): ?>
         <div class="d-flex flex-wrap gap-2 mb-3"><?php $scrapeTotal = 0; foreach ($lastScrape as $result) { $scrapeTotal += count($result['rows'] ?? []); } ?><span class="badge text-bg-light"><?php echo count($lastScrape); ?> source(s)</span><span class="badge text-bg-success"><?php echo $scrapeTotal; ?> entrée(s)</span></div>
         <div class="result-card p-3 mb-3"><form method="post" class="row g-2 align-items-end"><input type="hidden" name="action" value="scrape_merge_all"><input type="hidden" name="tab" value="scrape"><div class="col-lg-5"><label class="form-label small">Fusionner tous les résultats dans</label><select class="form-select" name="platform_id" required><option value="">Choisir une plateforme</option><?php foreach ($platformsAll as $platform): ?><option value="<?php echo (int)$platform['id']; ?>"><?php echo rgsx_db_h(rgsx_db_platform_label($platform)); ?></option><?php endforeach; ?></select></div><div class="col-lg-3"><label class="form-label small">Mode</label><select class="form-select" name="merge_mode"><option value="upsert">Ajouter et mettre à jour</option><option value="append">Ajouter uniquement les nouveaux</option></select></div><div class="col-lg-4"><button class="btn btn-success w-100">Fusionner tous les résultats</button></div></form></div>
